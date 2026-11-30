@@ -100,7 +100,7 @@ export const TICK = 1 / 60
  * the tower combos (COMBO in config), to 6 for four bosses at most, and to 7
  * for the army bonus (ARMY), the 8% curve past wave 45, the shaman (HEAL),
  * the "Kill healer" aim, the talent cards after every boss wave (cards.ts) and
- * maze mode.
+ * maze mode, and to 8 for the cards coming only once the boss wave is beaten.
  *
  * An older record was produced under different rules, so replaying it here
  * would not reproduce it. The verifier rejects the mismatch rather than
@@ -108,7 +108,7 @@ export const TICK = 1 / 60
  */
 export { suggestCard } from './cards'
 
-export const RECORD_VERSION = 7
+export const RECORD_VERSION = 8
 /**
  * A revive rallies the towers: the wave fought again is fought at this much
  * damage. Without it a revive only refilled the lives, the same board met the
@@ -160,6 +160,8 @@ export interface HudState {
   army: number
   /** Talent cards on offer after a boss wave (cards.ts): no wave starts until one is taken. */
   cardOffer: CardId[] | null
+  /** The boss wave those cards are for: the wave on the field may be the next one. */
+  cardWave: number
   /** The cards taken this run, in order. */
   cards: CardId[]
 }
@@ -358,6 +360,7 @@ export class Engine {
       callBonus: null,
       army: 0,
       cardOffer: null,
+      cardWave: 0,
       cards: [],
     }
     if (!this.headless) {
@@ -409,7 +412,11 @@ export class Engine {
       }
       const dt = Math.min(t - this.lastTime, 0.25)
       this.lastTime = t
-      if (!this.over) {
+      // Talent cards on offer: the game holds still until one is taken, so
+      // nothing walks while the player reads them. Nothing is lost on the
+      // server either: ticks that are not played are not recorded.
+      if (this.state.cardOffer) this.accumulator = 0
+      if (!this.over && !this.state.cardOffer) {
         // The break between waves runs at 1x whatever the speed: it is for
         // planning and for calling the next wave early, and at 5x it was
         // gone in two seconds. Only how fast ticks are played changes, not
@@ -427,7 +434,7 @@ export class Engine {
         // there too (`step` is a no-op once over), so a tick counted after the
         // death would put a revive stamped on it somewhere the replay never
         // reaches.
-        while (this.accumulator >= TICK && steps < MAX_TICKS_PER_FRAME && !this.over) {
+        while (this.accumulator >= TICK && steps < MAX_TICKS_PER_FRAME && !this.over && !this.state.cardOffer) {
           this.simulate(TICK)
           this.tickCount += 1
           this.accumulator -= TICK
@@ -638,8 +645,6 @@ export class Engine {
       this.state.gold += done + early
       this.float(`+${done}`, C.width / 2, C.height * 0.45, '#ffd94d')
       if (early > 0) this.float(`+${early} EARLY`, C.width / 2, C.height * 0.4, '#ffd94d')
-      // A boss wave called past is a boss wave beaten: its cards come now.
-      this.offerCards()
     } else if (this.state.autoWave && this.interludeRemaining > 0) {
       const bonus = Math.floor(this.interludeRemaining) * 2
       if (bonus > 0) {
@@ -830,6 +835,7 @@ export class Engine {
   private startWave() {
     this.state.wave += 1
     this.recordBest()
+    if (this.endless && offersAfter(this.state.wave)) this.bossWave = this.state.wave
     const plan = wavePlan(this.state.wave, this.endless, this.mode.kind === 'maze')
     if (this.mode.kind === 'level') {
       plan.baseHP *= hpMult(this.mode.id)
@@ -866,7 +872,6 @@ export class Engine {
     const bonus = completionBonus(this.state.wave, this.endless)
     this.state.gold += bonus
     this.float(`+${bonus}`, C.width / 2, C.height * 0.45, '#ffd94d')
-    this.offerCards()
     this.interludeRemaining = this.mode.kind === 'maze' ? MAZE.interlude : C.interlude
     this.state.phase = 'interlude'
     this.emit()
@@ -926,6 +931,7 @@ export class Engine {
     this.moveEnemies(dt)
     this.updateTowers(dt)
     this.updateProjectiles(dt)
+    this.checkBossBeaten()
 
     for (const t of this.towers.values()) if (t.pop > 0) t.pop = Math.max(0, t.pop - dt)
     for (let i = this.fx.length - 1; i >= 0; i--) {
@@ -1191,13 +1197,33 @@ export class Engine {
     return n ? per ** n : 1
   }
 
+  /** The boss wave on the field whose cards are still to come, if any. */
+  private bossWave: number | null = null
+
+  /**
+   * The cards come when the boss wave is beaten: all of it out and none of it
+   * left standing. Not when the next wave is called early with the boss still
+   * walking (2026-11-30, a player saw the cards come up before the boss died).
+   */
+  private checkBossBeaten() {
+    const w = this.bossWave
+    if (w === null || this.over) return
+    // Still spawning, if it is the wave on the field.
+    if (this.state.wave === w && this.spawnQueue.length) return
+    if (this.enemies.some((e) => e.wave === w)) return
+    this.bossWave = null
+    this.offerCards(w)
+  }
+
   /** After a boss wave in endless: three cards, the same for everyone on this map. */
-  private offerCards() {
-    const wave = this.state.wave
+  private offerCards(wave: number) {
     if (!this.endless || !offersAfter(wave) || this.offered.has(wave)) return
     this.offered.add(wave)
     const offer = offerCards(this.seed, wave, this.state.cards)
-    if (offer.length) this.state.cardOffer = offer
+    if (offer.length) {
+      this.state.cardOffer = offer
+      this.state.cardWave = wave
+    }
     sfx.play('wave')
   }
 
