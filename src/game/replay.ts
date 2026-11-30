@@ -72,7 +72,9 @@ export function replayRun(record: RunRecord, opts: ReplayOptions = {}): ReplayRe
   const mode: GameMode =
     record.mode === 'level' && record.levelId
       ? { kind: 'level', id: record.levelId }
-      : { kind: 'endless' }
+      : record.mode === 'maze'
+        ? { kind: 'maze' }
+        : { kind: 'endless' }
 
   const engine = new Engine(null, mode, 0, BigInt(record.seed))
 
@@ -123,6 +125,11 @@ export function replayRun(record: RunRecord, opts: ReplayOptions = {}): ReplayRe
         case 'revive':
           if (revives < maxRevives && engine.revive()) revives++
           else rejected++
+          break
+        case 'card':
+          // Only a card that was on offer at that tick: anything else did not
+          // happen the way the record says.
+          if (!a.card || !engine.pickCard(a.card)) rejected++
           break
         case 'bonus': {
           // Replayed as a delta at the tick it arrived, so an async wallet

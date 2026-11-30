@@ -1,11 +1,11 @@
 // Tiny WebAudio synth — the web counterpart of the generated .wav bank on iOS.
 // No assets, no latency, and it stays silent until the first user gesture.
 
-type Name =
+export type Name =
   | 'shoot' | 'cannon' | 'boom' | 'zap' | 'coin' | 'place'
   | 'upgrade' | 'sell' | 'wave' | 'leak' | 'gameover' | 'victory' | 'tap'
 
-interface Tone {
+export interface Tone {
   type: OscillatorType
   from: number
   to: number
@@ -14,7 +14,8 @@ interface Tone {
   noise?: boolean
 }
 
-const BANK: Record<Name, Tone[]> = {
+/** Exported for the video tool, which renders the same sounds offline (src/video/audio.ts). */
+export const BANK: Record<Name, Tone[]> = {
   shoot: [{ type: 'triangle', from: 780, to: 320, dur: 0.07, gain: 0.1 }],
   cannon: [{ type: 'square', from: 180, to: 60, dur: 0.16, gain: 0.16, noise: true }],
   boom: [{ type: 'sawtooth', from: 140, to: 40, dur: 0.28, gain: 0.16, noise: true }],

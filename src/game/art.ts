@@ -19,6 +19,8 @@ export const SPRITE_NAMES = [
   'walk_grunt_1', 'walk_grunt_2', 'walk_grunt_3', 'walk_grunt_4',
   'walk_runner_1', 'walk_runner_2', 'walk_runner_3', 'walk_runner_4',
   'walk_armored_1', 'walk_armored_2', 'walk_armored_3', 'walk_armored_4',
+  'en_healer', 'walk_healer_1', 'walk_healer_2', 'walk_healer_3', 'walk_healer_4',
+  'en_flier', 'walk_flier_1', 'walk_flier_2', 'walk_flier_3', 'walk_flier_4',
   'nat_bush', 'nat_pine', 'nat_rock', 'nat_tree',
   'gate_castle', 'gate_portal',
   'tile2_grass', 'tile2_path',

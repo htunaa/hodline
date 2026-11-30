@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "build": "esbuild src/game/replay.ts --bundle --format=esm --platform=node --outfile=dist/replay.mjs --define:import.meta.env.BASE_URL='\"/\"' --log-level=warning",
-    "verify": "npm run build && node verify.mjs examples/endless-wave-51.json"
+    "verify": "npm run build && node verify.mjs examples/endless-wave-42.json"
   },
   "devDependencies": {
     "esbuild": "0.21.5"

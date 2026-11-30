@@ -121,3 +121,51 @@ export function mapForLevel(def: LevelDef): GameMap {
   }
   return generateMap(def.seed)
 }
+
+/**
+ * Maze mode (2026-11-30): an open field. Nothing but a gate at the top and the
+ * castle at the bottom, a few stones and trees; the road is whatever the
+ * player's towers leave open (the engine works it out, see Engine.flow).
+ *
+ * `path` holds just the gate and the castle cells, so the code that draws and
+ * places the two gates works as it does on any map.
+ */
+export function generateMazeMap(seed: bigint): GameMap {
+  const rng = new SplitMix64(seed ^ 0x6d617a65n)
+  const cols = C.cols
+  const rows = C.rows
+  const gate = { x: 2 + rng.bound(cols - 4), y: 0 }
+  const castle = { x: 2 + rng.bound(cols - 4), y: rows - 1 }
+  const path = [gate, castle]
+  const pathSet = new Set(path.map(key))
+  // Obstacles away from both gates and off the edges, never one that walls the
+  // castle off from the gate.
+  const decor = new Map<string, number>()
+  const want = 4 + rng.bound(3)
+  for (let tries = 0; decor.size < want && tries < 200; tries++) {
+    const p = { x: 1 + rng.bound(cols - 2), y: 2 + rng.bound(rows - 4) }
+    const k = key(p)
+    if (decor.has(k) || Math.abs(p.x - gate.x) + Math.abs(p.y - gate.y) < 3 || Math.abs(p.x - castle.x) + Math.abs(p.y - castle.y) < 3) continue
+    decor.set(k, rng.bound(3))
+    if (!connected(cols, rows, gate, castle, (q) => decor.has(key(q)))) decor.delete(k)
+  }
+  return { cols, rows, path, pathSet, decor }
+}
+
+/** Whether `to` can be walked to from `from` in four directions around `blocked` cells. */
+export function connected(cols: number, rows: number, from: GridPoint, to: GridPoint, blocked: (p: GridPoint) => boolean) {
+  const seen = new Uint8Array(cols * rows)
+  const queue = [from]
+  seen[from.y * cols + from.x] = 1
+  while (queue.length) {
+    const p = queue.shift()!
+    if (p.x === to.x && p.y === to.y) return true
+    for (const [dx, dy] of [[0, 1], [-1, 0], [1, 0], [0, -1]]) {
+      const q = { x: p.x + dx, y: p.y + dy }
+      if (q.x < 0 || q.y < 0 || q.x >= cols || q.y >= rows || seen[q.y * cols + q.x] || blocked(q)) continue
+      seen[q.y * cols + q.x] = 1
+      queue.push(q)
+    }
+  }
+  return false
+}

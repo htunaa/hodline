@@ -227,9 +227,10 @@ function computeTowerStats(kind: TowerKind, level: number): TowerStats {
  *   health left, so the tower stays on one target until it falls instead of
  *   spreading its shots around.
  * - armored: armoured enemies first, then furthest along.
+ * - healer: shamans first (HEAL), then furthest along. The "Kill healer" button.
  */
-export type TargetMode = 'first' | 'strong' | 'armored'
-export const TARGET_MODES: TargetMode[] = ['first', 'strong', 'armored']
+export type TargetMode = 'first' | 'strong' | 'armored' | 'healer'
+export const TARGET_MODES: TargetMode[] = ['first', 'strong', 'armored', 'healer']
 
 /**
  * Whether a tower aims at all. Flame breathes on everything in range, frost
@@ -259,6 +260,24 @@ export const COMBO = {
   burstShare: 0.12,
   burstRadius: 70,
 } as const
+
+/**
+ * The army bonus: every kind of tower on the board past the second makes every
+ * tower hit `per` harder. All eight kinds: +30%. Endless only (the campaign's
+ * star thresholds were tuned without it).
+ *
+ * Asked for on 2026-11-30: "the more kinds of tower, the further it should
+ * go". In the eight best runs flame did 73-92% of all damage; its death
+ * explosion is a share of the enemy's health and grows with it, nothing else
+ * does, so one kind everywhere was the answer. Measured with
+ * tools/balance-sim.mjs, 12 maps: the bot that builds a mixed board went from
+ * a median of 45 (worst 32) to 49 (worst 40).
+ *
+ * Counted by kinds standing, not by how many of each, and every kind counts
+ * the same, frost and beacon too: a slow and a boost are part of an army.
+ */
+export const ARMY = { free: 2, per: 0.05 } as const
+export const armyBonus = (kinds: number) => 1 + ARMY.per * Math.max(0, kinds - ARMY.free)
 
 export type TowerStatKey = 'damage' | 'flame' | 'frost' | 'tesla' | 'beacon' | 'mortar' | 'lance'
 
@@ -297,7 +316,7 @@ export function towerReadout(
   }
 }
 
-export type EnemyKind = 'runner' | 'grunt' | 'brute' | 'boss' | 'armored'
+export type EnemyKind = 'runner' | 'grunt' | 'brute' | 'boss' | 'armored' | 'healer' | 'flier'
 
 interface EnemyDef {
   hpMult: number
@@ -315,6 +334,81 @@ export const ENEMY: Record<EnemyKind, EnemyDef> = {
   brute: { hpMult: 2.8, speed: 54, goldMult: 2.2, livesCost: 1, radius: 21, armorMult: 0 },
   boss: { hpMult: 22, speed: 40, goldMult: 18, livesCost: 3, radius: 28, armorMult: 0 },
   armored: { hpMult: 1.6, speed: 66, goldMult: 1.6, livesCost: 1, radius: 18, armorMult: 1 },
+  healer: { hpMult: 1.4, speed: 62, goldMult: 2.5, livesCost: 1, radius: 17, armorMult: 0 },
+  /** Maze mode only: flies straight from the gate to the castle over every wall. */
+  flier: { hpMult: 0.9, speed: 64, goldMult: 1.3, livesCost: 1, radius: 16, armorMult: 0 },
+}
+
+/**
+ * Maze mode (2026-11-30): endless rules on an open field where the towers are
+ * the walls. The road can be made many times longer than any endless road, so
+ * the enemies are tougher (`hpMult`), and since towers cannot be sold while a
+ * wave is on (that would reopen the maze under their feet) the break between
+ * waves is longer (`interlude`, `interludeFirst`, seconds).
+ *
+ * From wave `fliersFrom`, the runner waves (wave % 5 === 3) send `flierShare`
+ * of their runners over the top as wyverns: the maze does nothing about them,
+ * only towers within reach of the straight line from the gate to the castle.
+ */
+export const MAZE = { hpMult: 1.6, interlude: 25, interludeFirst: 30, fliersFrom: 8, flierShare: 0.5 } as const
+
+function withFliers(entries: { kind: EnemyKind; count: number }[], wave: number, maze: boolean) {
+  if (!maze || wave < MAZE.fliersFrom || wave % 5 !== 3) return entries
+  const out = entries.map((e) => ({ ...e }))
+  const runners = out.find((e) => e.kind === 'runner')
+  if (!runners) return entries
+  const n = Math.floor(runners.count * MAZE.flierShare)
+  runners.count -= n
+  out.push({ kind: 'flier', count: n })
+  return out.filter((e) => e.count > 0)
+}
+
+/**
+ * The shaman: every `every` seconds it heals everything within `range` of it,
+ * itself included, by `share` of each one's full health (a boss by `bossShare`:
+ * its health is so large that the same share would make it unkillable).
+ *
+ * Added on 2026-11-30 so the answer to a wave is not always more flame: a slow
+ * stream of small hits loses to it, and the towers that can pick it out of the
+ * crowd and finish it fast win. The "Kill healer" aim (TargetMode `healer`)
+ * exists for exactly that. Endless only, from wave `from`, one more every
+ * `step` waves, at most `max`. Shamans do not stack: an enemy healed waits
+ * `every` seconds before any shaman can heal it again.
+ *
+ * Measured with tools/balance-sim.mjs, 12 maps, mixed bot aiming at shamans:
+ * no shamans, mean wave 46.7; these numbers 44.4. One per boss on the boss
+ * waves took it to 44 with a worst of 34, and 8% every 2 s with up to five,
+ * stacking, to a median of 35: an answerable enemy, not a new wall.
+ */
+export const HEAL = { every: 2.5, range: 85, share: 0.05, bossShare: 0.01, from: 12, step: 10, max: 3 } as const
+
+/**
+ * Turns some of a wave into shamans: one at wave 12, one more every 10 waves,
+ * at most 3, in place of grunts (or whatever is most numerous). None on boss
+ * waves.
+ */
+function withHealers(
+  entries: { kind: EnemyKind; count: number }[],
+  wave: number,
+  endless: boolean,
+  boss: boolean,
+): { kind: EnemyKind; count: number }[] {
+  if (!endless || wave < HEAL.from) return entries
+  // Never on a boss wave: the owner's call ("too hard"), and the sim agreed.
+  const want = boss ? 0 : Math.min(HEAL.max, 1 + Math.floor((wave - HEAL.from) / HEAL.step))
+  if (!want) return entries
+  const out = entries.map((e) => ({ ...e }))
+  const from = boss
+    ? out.find((e) => e.kind === 'grunt')
+    : (out.find((e) => e.kind === 'grunt') ?? [...out].sort((a, b) => b.count - a.count)[0])
+  if (!from) return entries
+  const n = Math.min(want, Math.max(0, from.count - 1))
+  from.count -= n
+  const healers = { kind: 'healer' as EnemyKind, count: n }
+  // Boss waves spawn in order, unshuffled: the shamans right after the bosses.
+  const at = boss ? out.findIndex((e) => e.kind === 'boss') + 1 : out.length
+  out.splice(at, 0, healers)
+  return out.filter((e) => e.count > 0)
 }
 
 /**
@@ -395,6 +489,16 @@ export const ENDLESS = {
    */
   lateFrom: 25,
   lateGrowth: 1.115,
+  /**
+   * And from this wave on by `deepGrowth`. 2026-11-30, after "50 and up is all
+   * but impossible": in the eight best players' runs nothing past 50 was lost
+   * to a lack of space (27-47 towers on ~90 cells), only to gold. Income grows
+   * by a fixed step a wave and health by a share of itself, so past 45 every
+   * board ran into the same wall. 8% a wave keeps 50-60 a climb for a good
+   * board, and past 60 it still outgrows any board in the end.
+   */
+  deepFrom: 45,
+  deepGrowth: 1.08,
   /** The endless boss: 14x a grunt's HP (campaign 22x), and 2 lives if it leaks (campaign 3). */
   bossHpMult: 14,
   bossLivesCost: 2,
@@ -430,28 +534,38 @@ export interface WavePlan {
   isBossWave: boolean
 }
 
-export function wavePlan(wave: number, endless = false): WavePlan {
+export function wavePlan(wave: number, endless = false, maze = false): WavePlan {
   const baseHP = !endless
     ? 26 * ipow(1.17, wave - 1)
     : wave <= ENDLESS.lateFrom
       ? 26 * ipow(ENDLESS.hpGrowth, wave - 1)
-      : 26 * ipow(ENDLESS.hpGrowth, ENDLESS.lateFrom - 1) * ipow(ENDLESS.lateGrowth, wave - ENDLESS.lateFrom)
+      : 26 *
+        ipow(ENDLESS.hpGrowth, ENDLESS.lateFrom - 1) *
+        ipow(ENDLESS.lateGrowth, Math.min(wave, ENDLESS.deepFrom) - ENDLESS.lateFrom) *
+        ipow(ENDLESS.deepGrowth, Math.max(0, wave - ENDLESS.deepFrom))
+  // Not `* (maze ? ... : 1)` folded into one line: the endless number must stay
+  // bit for bit what it was, or every endless record would replay differently.
   const gold = (2.0 + wave * 0.12) * (endless ? ENDLESS.goldScale : 1)
   const interval = Math.max(0.45, 0.95 - wave * 0.012)
 
   if (wave % 10 === 0) {
     const bossCount = endless ? Math.min(ENDLESS.maxBosses, Math.floor(wave / 10)) : Math.floor(wave / 10)
     return {
-      entries: withArmored(
-        [
-          { kind: 'boss', count: bossCount },
-          { kind: 'grunt', count: Math.min(20, 6 + Math.floor(wave / 2)) },
-        ],
+      entries: withHealers(
+        withArmored(
+          [
+            { kind: 'boss', count: bossCount },
+            { kind: 'grunt', count: Math.min(20, 6 + Math.floor(wave / 2)) },
+          ],
+          wave,
+          endless,
+        ),
         wave,
         endless,
+        true,
       ),
       spawnInterval: interval * 1.6,
-      baseHP,
+      baseHP: maze ? baseHP * MAZE.hpMult : baseHP,
       goldPerKill: gold,
       isBossWave: true,
     }
@@ -485,9 +599,9 @@ export function wavePlan(wave: number, endless = false): WavePlan {
       ]
   }
   return {
-    entries: withArmored(entries, wave, endless),
+    entries: withHealers(withFliers(withArmored(entries, wave, endless), wave, maze), wave, endless, false),
     spawnInterval: interval,
-    baseHP,
+    baseHP: maze ? baseHP * MAZE.hpMult : baseHP,
     goldPerKill: gold,
     isBossWave: false,
   }

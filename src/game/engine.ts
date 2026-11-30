@@ -6,9 +6,12 @@ import {
   COMBO,
   EARLY_CALL_SHARE,
   ENEMY,
+  HEAL,
+  MAZE,
   TARGET_MODES,
   TOWER_COST,
   aims,
+  armyBonus,
   armorFor,
   completionBonus,
   enemyDef,
@@ -32,19 +35,21 @@ import {
   towerDrawScale,
   walkFrames,
 } from './art'
+import { CONVICTION, NO_COSMETICS, convictionTower, drawMark, drawTrail, type Cosmetics } from './cosmetics'
 import { goldMult, hpMult, level as levelDef, waveTarget } from './levels'
 import type { GameMap, GridPoint } from './map'
-import { center, generateMap, isBuildable, key, mapForLevel } from './map'
+import { center, generateMap, generateMazeMap, isBuildable, key, mapForLevel } from './map'
 import { Progress } from './progress'
 import { Rng, dist, randomSeed } from './rng'
 import { sfx } from './sfx'
+import { CARD, type CardId, offerCards, offersAfter } from './cards'
 
-export type GameMode = { kind: 'level'; id: number } | { kind: 'endless' }
+export type GameMode = { kind: 'level'; id: number } | { kind: 'endless' } | { kind: 'maze' }
 
 /** One player action, stamped with the simulation tick it landed on. */
 export interface RunAction {
   tick: number
-  type: 'place' | 'upgrade' | 'sell' | 'wave' | 'bonus' | 'revive' | 'target'
+  type: 'place' | 'upgrade' | 'sell' | 'wave' | 'bonus' | 'revive' | 'target' | 'card'
   x?: number
   y?: number
   kind?: TowerKind
@@ -53,6 +58,8 @@ export interface RunAction {
   amount?: number
   /** For a revive: the burn transaction that paid for it, checked by the server. */
   tx?: string
+  /** For a card action: the talent card taken (cards.ts). */
+  card?: CardId
 }
 
 /**
@@ -62,7 +69,7 @@ export interface RunAction {
 export interface RunRecord {
   version: number
   seed: string
-  mode: 'endless' | 'level'
+  mode: 'endless' | 'level' | 'maze'
   levelId: number | null
   ticks: number
   actions: RunAction[]
@@ -89,14 +96,19 @@ export const TICK = 1 / 60
 /**
  * Bumped to 2 for the lance, mortar, beacon and armoured enemies, to 3 for the
  * gentler endless curve past wave 25 and the revive rally, to 4 for the
- * softer endless boss and the 1.12 late curve, and to 5 for target choice and
- * the tower combos (COMBO in config).
+ * softer endless boss and the 1.12 late curve, to 5 for target choice and
+ * the tower combos (COMBO in config), to 6 for four bosses at most, and to 7
+ * for the army bonus (ARMY), the 8% curve past wave 45, the shaman (HEAL),
+ * the "Kill healer" aim, the talent cards after every boss wave (cards.ts) and
+ * maze mode.
  *
  * An older record was produced under different rules, so replaying it here
  * would not reproduce it. The verifier rejects the mismatch rather than
  * re-simulating under today's tables and calling the disagreement cheating.
  */
-export const RECORD_VERSION = 6
+export { suggestCard } from './cards'
+
+export const RECORD_VERSION = 7
 /**
  * A revive rallies the towers: the wave fought again is fought at this much
  * damage. Without it a revive only refilled the lives, the same board met the
@@ -144,6 +156,12 @@ export interface HudState {
    * still on the field; null while it cannot be called (see canCallEarly).
    */
   callBonus: number | null
+  /** The army bonus in percent (ARMY in config): 0 until a third kind of tower stands. */
+  army: number
+  /** Talent cards on offer after a boss wave (cards.ts): no wave starts until one is taken. */
+  cardOffer: CardId[] | null
+  /** The cards taken this run, in order. */
+  cards: CardId[]
 }
 
 interface Enemy {
@@ -169,6 +187,14 @@ interface Enemy {
   height: number
   /** The wave it came with. Two waves can share the field. */
   wave: number
+  /** A shaman's seconds to its next heal (HEAL); unused by the rest. */
+  healCd: number
+  /** Drawing only: seconds left of the green glow after being healed. */
+  healed: number
+  /** Seconds before any shaman may heal it again: shamans do not stack. */
+  healLock: number
+  /** Maze mode: the cell it is walking to (y * cols + x). Unused elsewhere. */
+  cell: number
 }
 
 interface Tower {
@@ -212,6 +238,14 @@ type FX =
   | { t: number; type: 'leak'; dur: number }
   | { t: number; type: 'ring'; dur: number; x: number; y: number; radius: number; color: string }
   | { t: number; type: 'muzzle'; dur: number; x: number; y: number }
+
+/** Maze mode: the order neighbours are tried in, so every machine finds the same road. */
+const NEIGHBOURS = [
+  [0, 1],
+  [-1, 0],
+  [1, 0],
+  [0, -1],
+] as const
 
 /** Cosmetic jitter only — never call this from anything that decides the run. */
 const rand = (a: number, b: number) => a + Math.random() * (b - a)
@@ -259,6 +293,13 @@ export class Engine {
   private lastTime = 0
   /** Drives cosmetic pulses (overcharge aura). */
   private clock = 0
+  /**
+   * How the board looks for this player (skins). Read in render() only, never
+   * in a tick: it must not be able to change a run or its replay.
+   */
+  private cosmetics: Cosmetics = NO_COSMETICS
+  /** Recent positions of each shot in flight, for trails. Drawing state, not game state. */
+  private trails = new WeakMap<Projectile, { x: number; y: number }[]>()
   private terrain: HTMLCanvasElement | null = null
   private scale = 1
 
@@ -286,15 +327,24 @@ export class Engine {
     this.rng = new Rng(seed)
     this.g = canvas ? canvas.getContext('2d') : null
     this.map =
-      mode.kind === 'level' ? mapForLevel(levelDef(mode.id) ?? levelDef(1)!) : generateMap(seed)
+      mode.kind === 'level'
+        ? mapForLevel(levelDef(mode.id) ?? levelDef(1)!)
+        : mode.kind === 'maze'
+          ? generateMazeMap(seed)
+          : generateMap(seed)
     this.waypoints = this.map.path.map(center)
+    if (mode.kind === 'maze') {
+      this.interludeRemaining = MAZE.interludeFirst
+      this.flow = this.flowField()
+      this.route = this.traceRoute()
+    }
     this.state = {
       gold: C.startGold,
       lives: C.startLives,
       wave: 0,
       waveTarget: mode.kind === 'level' ? waveTarget(mode.id) : null,
       phase: 'interlude',
-      interlude: C.interludeFirst,
+      interlude: mode.kind === 'maze' ? MAZE.interludeFirst : C.interludeFirst,
       speed: 1,
       autoWave: true,
       palette: null,
@@ -306,6 +356,9 @@ export class Engine {
       upgradesDone: 0,
       revives: 0,
       callBonus: null,
+      army: 0,
+      cardOffer: null,
+      cards: [],
     }
     if (!this.headless) {
       this.buildTerrain()
@@ -401,6 +454,13 @@ export class Engine {
     return this.over
   }
 
+  /** Changes how the board looks (skins). Drawing only: the run is not touched. */
+  setCosmetics(c: Cosmetics) {
+    this.cosmetics = c
+    if (!c.trail) this.trails = new WeakMap()
+    this.render()
+  }
+
   /** Advance exactly one tick. A replay's only clock. */
   step() {
     if (this.over) return
@@ -471,6 +531,9 @@ export class Engine {
         case 'bonus':
           this.grantBonus(this.bonusTotal + Math.max(0, Math.floor(a.amount ?? 0)))
           break
+        case 'card':
+          if (a.card) this.pickCard(a.card)
+          break
       }
     }
     const total = Math.max(0, Math.floor(record.ticks))
@@ -534,7 +597,7 @@ export class Engine {
     return {
       version: RECORD_VERSION,
       seed: this.seed.toString(),
-      mode: this.mode.kind === 'level' ? 'level' : 'endless',
+      mode: this.mode.kind,
       levelId: this.mode.kind === 'level' ? this.mode.id : null,
       ticks: this.tickCount,
       actions: this.actions,
@@ -564,17 +627,19 @@ export class Engine {
   }
 
   callNextWave() {
-    if (this.over) return
+    if (this.over || this.state.cardOffer) return
     if (this.fighting && !this.canCallEarly()) return
     if (!this.headless) this.actions.push({ tick: this.tickCount, type: 'wave' })
     if (this.fighting) {
       // The wave on the field will never reach endWave as itself: its
       // completion bonus is paid now, with the bonus for the risk on top.
-      const done = completionBonus(this.state.wave, this.mode.kind === 'endless')
+      const done = completionBonus(this.state.wave, this.endless)
       const early = this.earlyBonus()
       this.state.gold += done + early
       this.float(`+${done}`, C.width / 2, C.height * 0.45, '#ffd94d')
       if (early > 0) this.float(`+${early} EARLY`, C.width / 2, C.height * 0.4, '#ffd94d')
+      // A boss wave called past is a boss wave beaten: its cards come now.
+      this.offerCards()
     } else if (this.state.autoWave && this.interludeRemaining > 0) {
       const bonus = Math.floor(this.interludeRemaining) * 2
       if (bonus > 0) {
@@ -610,11 +675,11 @@ export class Engine {
       max += e.maxHP
     }
     if (max <= 0) return 0
-    return Math.round(completionBonus(this.state.wave, this.mode.kind === 'endless') * EARLY_CALL_SHARE * (hp / max))
+    return Math.round(completionBonus(this.state.wave, this.endless) * EARLY_CALL_SHARE * (hp / max))
   }
 
   private get maxLevel() {
-    return maxTowerLevel(this.mode.kind === 'endless')
+    return maxTowerLevel(this.endless)
   }
 
   upgradeSelected() {
@@ -629,7 +694,7 @@ export class Engine {
   upgradeAt(cellKey: string | null) {
     const t = cellKey ? this.towers.get(cellKey) : null
     if (!t || t.level >= this.maxLevel) return
-    const cost = upgradeCost(t.kind, t.level + 1)
+    const cost = this.upgradePrice(t)
     if (this.state.gold < cost) return
     if (!this.headless) this.actions.push({ tick: this.tickCount, type: 'upgrade', x: t.cell.x, y: t.cell.y })
     this.state.gold -= cost
@@ -645,11 +710,13 @@ export class Engine {
 
   sellAt(cellKey: string | null) {
     const t = cellKey ? this.towers.get(cellKey) : null
-    if (!t) return
+    if (!t || !this.canSell) return
     if (!this.headless) this.actions.push({ tick: this.tickCount, type: 'sell', x: t.cell.x, y: t.cell.y })
     this.state.gold += this.sellValue(t)
     this.float(`+${this.sellValue(t)}`, t.x, t.y, '#ffd94d')
     this.towers.delete(cellKey!)
+    this.remaze()
+    this.countArmy()
     sfx.play('sell')
     if (cellKey === this.selectedCell) this.deselect()
     this.emit()
@@ -711,8 +778,17 @@ export class Engine {
 
   // MARK: - Terrain
 
+  /**
+   * Pixels of ground drawn per board unit. 2 covers every phone; the video tool
+   * (src/video) raises it for its close-ups and builds the ground again.
+   * Drawing only.
+   */
+  private terrainPx = 2
+  /** Scratch canvas an enemy's sprite is tinted on (drawEnemy). Drawing only. */
+  private wash: HTMLCanvasElement | null = null
+
   private buildTerrain() {
-    const px = 2
+    const px = this.terrainPx
     const cv = document.createElement('canvas')
     cv.width = C.width * px
     cv.height = C.height * px
@@ -754,7 +830,7 @@ export class Engine {
   private startWave() {
     this.state.wave += 1
     this.recordBest()
-    const plan = wavePlan(this.state.wave, this.mode.kind === 'endless')
+    const plan = wavePlan(this.state.wave, this.endless, this.mode.kind === 'maze')
     if (this.mode.kind === 'level') {
       plan.baseHP *= hpMult(this.mode.id)
       plan.goldPerKill *= goldMult(this.mode.id)
@@ -787,10 +863,11 @@ export class Engine {
       this.triggerVictory()
       return
     }
-    const bonus = completionBonus(this.state.wave, this.mode.kind === 'endless')
+    const bonus = completionBonus(this.state.wave, this.endless)
     this.state.gold += bonus
     this.float(`+${bonus}`, C.width / 2, C.height * 0.45, '#ffd94d')
-    this.interludeRemaining = C.interlude
+    this.offerCards()
+    this.interludeRemaining = this.mode.kind === 'maze' ? MAZE.interlude : C.interlude
     this.state.phase = 'interlude'
     this.emit()
   }
@@ -798,7 +875,7 @@ export class Engine {
   private spawnEnemy(kind: EnemyKind) {
     if (!this.plan) return
     const first = this.waypoints[0]
-    const def = enemyDef(kind, this.mode.kind === 'endless')
+    const def = enemyDef(kind, this.endless)
     const hp = this.plan.baseHP * def.hpMult
     const frames = walkFrames(kind)
     const height = frames || character(kind) ? def.radius * 3.0 : def.radius * 2.2
@@ -821,6 +898,10 @@ export class Engine {
       damaged: false,
       height,
       wave: this.state.wave,
+      healCd: HEAL.every / 2,
+      healed: 0,
+      healLock: 0,
+      cell: this.cellIndex(this.map.path[0]),
     })
   }
 
@@ -837,7 +918,7 @@ export class Engine {
         }
       }
       if (!this.spawnQueue.length && !this.enemies.length) this.endWave()
-    } else if (this.state.autoWave && !this.over) {
+    } else if (this.state.autoWave && !this.over && !this.state.cardOffer) {
       this.interludeRemaining -= dt
       if (this.interludeRemaining <= 0) this.startWave()
     }
@@ -854,22 +935,45 @@ export class Engine {
     }
   }
 
+  /** Every shaman whose turn it is heals what stands around it (HEAL in config). */
+  private heal(dt: number) {
+    for (const h of this.enemies) {
+      if (h.kind !== 'healer' || h.hp <= 0) continue
+      h.healCd -= dt
+      if (h.healCd > 0) continue
+      h.healCd += HEAL.every
+      let any = false
+      for (const e of this.enemies) {
+        if (e.hp <= 0 || e.hp >= e.maxHP || e.healLock > 0 || dist(e.x - h.x, e.y - h.y) > HEAL.range) continue
+        e.hp = Math.min(e.maxHP, e.hp + e.maxHP * (e.kind === 'boss' ? HEAL.bossShare : HEAL.share))
+        e.healed = 0.5
+        e.healLock = HEAL.every
+        any = true
+      }
+      this.fx.push({ t: 0, type: 'ring', dur: 0.55, x: h.x, y: h.y, radius: HEAL.range, color: any ? '#7dff6a' : 'rgba(125,255,106,0.45)' })
+    }
+  }
+
   private moveEnemies(dt: number) {
+    this.heal(dt)
     for (const e of this.enemies) {
       e.slow = 1
+      if (e.healed > 0) e.healed = Math.max(0, e.healed - dt)
+      if (e.healLock > 0) e.healLock = Math.max(0, e.healLock - dt)
       if (e.burn > 0) e.burn = Math.max(0, e.burn - dt)
       if (e.shred > 0) e.shred = Math.max(0, e.shred - dt)
     }
     for (const t of this.towers.values()) {
       if (t.kind !== 'frost') continue
-      const s = towerStats(t.kind, t.level)
+      const s = this.statsOf(t)
       for (const e of this.enemies) {
         if (dist(e.x - t.x, e.y - t.y) <= s.range) e.slow = Math.min(e.slow, s.slowFactor)
       }
     }
 
     const leaked: Enemy[] = []
-    for (const e of this.enemies) {
+    if (this.mode.kind === 'maze') this.moveMaze(dt, leaked)
+    else for (const e of this.enemies) {
       e.spawnT = Math.min(1, e.spawnT + dt / 0.35)
       e.animT += dt
       if (e.nextWaypoint >= this.waypoints.length) {
@@ -896,7 +1000,7 @@ export class Engine {
 
     for (const e of leaked) {
       this.removeEnemy(e)
-      const cost = enemyDef(e.kind, this.mode.kind === 'endless').livesCost
+      const cost = enemyDef(e.kind, this.endless).livesCost
       const leak = (this.stats.leaks[e.kind] ??= { count: 0, lives: 0 })
       leak.count += 1
       leak.lives += Math.min(cost, this.state.lives)
@@ -908,11 +1012,260 @@ export class Engine {
     if (leaked.length) this.emit()
   }
 
+  /**
+   * Maze mode: walkers go cell to cell down the flow field, choosing their next
+   * cell only on arriving, so a tower built ahead of them changes where they
+   * turn and never what they are already walking into. Fliers go straight for
+   * the castle. Progress is the road left, negated, so "first" is the one
+   * nearest the castle however long the maze.
+   */
+  private moveMaze(dt: number, leaked: Enemy[]) {
+    const cols = this.map.cols
+    const castle = this.waypoints[this.waypoints.length - 1]
+    const exit = this.cellIndex(this.map.path[this.map.path.length - 1])
+    for (const e of this.enemies) {
+      e.spawnT = Math.min(1, e.spawnT + dt / 0.35)
+      e.animT += dt
+      let step = ENEMY[e.kind].speed * dt * e.slow
+      if (e.kind === 'flier') {
+        const dx = castle.x - e.x
+        const dy = castle.y - e.y
+        const d = dist(dx, dy)
+        if (d <= step) leaked.push(e)
+        else {
+          e.x += (dx / d) * step
+          e.y += (dy / d) * step
+        }
+        if (Math.abs(dx) > 0.5) e.faceRight = dx > 0
+        e.progress = -Math.max(0, d - step)
+        continue
+      }
+      // A walker may reach a cell and turn in the same tick.
+      for (let guard = 0; guard < 4 && step > 0; guard++) {
+        const to = center({ x: e.cell % cols, y: Math.floor(e.cell / cols) })
+        const dx = to.x - e.x
+        const dy = to.y - e.y
+        const d = dist(dx, dy)
+        if (Math.abs(dx) > 0.5) e.faceRight = dx > 0
+        if (d > step) {
+          e.x += (dx / d) * step
+          e.y += (dy / d) * step
+          step = 0
+          break
+        }
+        e.x = to.x
+        e.y = to.y
+        step -= d
+        if (e.cell === exit) {
+          leaked.push(e)
+          break
+        }
+        e.cell = this.flow ? this.nextCell(e.cell, this.flow) : exit
+      }
+      const left = this.flow && this.flow[e.cell] >= 0 ? this.flow[e.cell] * C.cell : 0
+      const to = center({ x: e.cell % cols, y: Math.floor(e.cell / cols) })
+      e.progress = -(left + dist(to.x - e.x, to.y - e.y))
+    }
+  }
+
   private inRange(e: Enemy, t: Tower, s: TowerStats) {
     const d = dist(e.x - t.x, e.y - t.y)
     // minRange is 0 for everything but the mortar, which cannot depress its
     // barrel far enough to defend the ground it is standing on.
     return d <= s.range + ENEMY[e.kind].radius && d >= s.minRange
+  }
+
+  // MARK: - Maze mode
+
+  /** Endless rules: endless itself and the maze, which is endless on an open field. */
+  private get endless() {
+    return this.mode.kind !== 'level'
+  }
+
+  /** Maze mode: steps to the castle from every cell, -1 where it cannot be reached. */
+  private flow: Int16Array | null = null
+  /** Maze mode: the road from the gate as it stands, cell centres, for drawing. */
+  private route: { x: number; y: number }[] = []
+
+  private cellIndex(p: GridPoint) {
+    return p.y * this.map.cols + p.x
+  }
+
+  /**
+   * Steps to the castle from every cell, walking in four directions around
+   * towers and stones; `extra` is a cell to treat as walled (a tower being
+   * considered). Breadth first from the castle, so it is exact and the same on
+   * every machine.
+   */
+  private flowField(extra = -1): Int16Array {
+    const { cols, rows } = this.map
+    const d = new Int16Array(cols * rows).fill(-1)
+    const castle = this.map.path[this.map.path.length - 1]
+    const start = this.cellIndex(castle)
+    d[start] = 0
+    const queue = [start]
+    for (let h = 0; h < queue.length; h++) {
+      const i = queue[h]
+      const x = i % cols
+      const y = (i - x) / cols
+      for (const [dx, dy] of NEIGHBOURS) {
+        const nx = x + dx
+        const ny = y + dy
+        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue
+        const j = ny * cols + nx
+        if (d[j] >= 0 || j === extra || this.map.decor.has(`${nx},${ny}`) || this.towers.has(`${nx},${ny}`)) continue
+        d[j] = d[i] + 1
+        queue.push(j)
+      }
+    }
+    return d
+  }
+
+  /** The next cell on the way to the castle from cell `i`: neighbours tried in a fixed order. */
+  private nextCell(i: number, d: Int16Array) {
+    const cols = this.map.cols
+    const x = i % cols
+    const y = (i - x) / cols
+    for (const [dx, dy] of NEIGHBOURS) {
+      const nx = x + dx
+      const ny = y + dy
+      if (nx < 0 || ny < 0 || nx >= cols || ny >= this.map.rows) continue
+      const j = ny * cols + nx
+      if (d[j] >= 0 && d[j] === d[i] - 1) return j
+    }
+    return i
+  }
+
+  private traceRoute() {
+    const out: { x: number; y: number }[] = []
+    if (!this.flow) return out
+    const cols = this.map.cols
+    let i = this.cellIndex(this.map.path[0])
+    for (let guard = 0; guard < 400 && this.flow[i] > 0; guard++) {
+      out.push(center({ x: i % cols, y: Math.floor(i / cols) }))
+      i = this.nextCell(i, this.flow)
+    }
+    out.push(center({ x: i % cols, y: Math.floor(i / cols) }))
+    return out
+  }
+
+  /**
+   * Maze mode: may a tower go here without cutting the castle off? Refused if
+   * the gate, or any walker's next cell, would have no way through, or if a
+   * walker is standing on it.
+   */
+  private mazeAllows(cell: GridPoint) {
+    const i = this.cellIndex(cell)
+    for (const e of this.enemies) {
+      if (e.kind === 'flier') continue
+      const here = this.cellIndex({ x: Math.floor(e.x / C.cell), y: Math.floor(e.y / C.cell) })
+      if (here === i || e.cell === i) return false
+    }
+    const d = this.flowField(i)
+    if (d[this.cellIndex(this.map.path[0])] < 0) return false
+    return this.enemies.every((e) => e.kind === 'flier' || d[e.cell] >= 0)
+  }
+
+  /** After a tower goes up or comes down: the new road, for the walkers and the screen. */
+  private remaze() {
+    if (this.mode.kind !== 'maze') return
+    this.flow = this.flowField()
+    this.route = this.traceRoute()
+  }
+
+  /** Maze mode: whether towers may be sold now (not while a wave is walking the maze). */
+  get canSell() {
+    return this.mode.kind !== 'maze' || !this.fighting
+  }
+
+  // MARK: - Talent cards (cards.ts)
+
+  /** The cards this run has taken (each once: a card taken is not offered again). */
+  private cards: Partial<Record<CardId, number>> = {}
+  /** Boss waves whose cards have been offered, so a revive does not offer them twice. */
+  private offered = new Set<number>()
+
+  /** `per` to the power of how many of `id` were taken: 1 with none. */
+  private cardPow(id: CardId, per: number) {
+    const n = this.cards[id]
+    return n ? per ** n : 1
+  }
+
+  /** After a boss wave in endless: three cards, the same for everyone on this map. */
+  private offerCards() {
+    const wave = this.state.wave
+    if (!this.endless || !offersAfter(wave) || this.offered.has(wave)) return
+    this.offered.add(wave)
+    const offer = offerCards(this.seed, wave, this.state.cards)
+    if (offer.length) this.state.cardOffer = offer
+    sfx.play('wave')
+  }
+
+  /** Takes one of the cards on offer. False if it is not on offer: a replay counts that as a bad record. */
+  pickCard(id: CardId): boolean {
+    if (!this.state.cardOffer?.includes(id)) return false
+    if (!this.headless) this.actions.push({ tick: this.tickCount, type: 'card', card: id })
+    this.cards[id] = (this.cards[id] ?? 0) + 1
+    this.state.cards = [...this.state.cards, id]
+    this.state.cardOffer = null
+    if (id === 'warchest') {
+      const gold = CARD.warchest.gold + CARD.warchest.perWave * this.state.wave
+      this.state.gold += gold
+      this.float(`+${gold}`, C.width / 2, C.height * 0.45, '#ffd94d')
+    }
+    if (id === 'walls') this.state.lives = Math.min(C.startLives, this.state.lives + CARD.walls.lives)
+    for (const t of this.towers.values()) t.pop = 0.2
+    sfx.play('upgrade')
+    this.publishSelection()
+    this.emit()
+    return true
+  }
+
+  /** A tower's numbers with the cards taken applied. */
+  private statsOf(t: { kind: TowerKind; level: number }): TowerStats {
+    const base = towerStats(t.kind, t.level)
+    switch (t.kind) {
+      case 'frost':
+        return this.cards.deepfreeze
+          ? { ...base, slowFactor: base.slowFactor * this.cardPow('deepfreeze', CARD.deepfreeze.slow), range: base.range * this.cardPow('deepfreeze', CARD.deepfreeze.range) }
+          : base
+      case 'tesla':
+        return this.cards.overload
+          ? { ...base, chain: base.chain + CARD.overload.chain * this.cards.overload, damage: base.damage * this.cardPow('overload', CARD.overload.damage) }
+          : base
+      case 'mortar':
+        return this.cards.siege ? { ...base, splash: base.splash * this.cardPow('siege', CARD.siege.splash) } : base
+      case 'ballista':
+        return this.cards.volley ? { ...base, fireInterval: base.fireInterval * this.cardPow('volley', CARD.volley.rate) } : base
+      case 'cannon':
+        return this.cards.heavyshot
+          ? { ...base, damage: base.damage * this.cardPow('heavyshot', CARD.heavyshot.damage), splash: base.splash * this.cardPow('heavyshot', CARD.heavyshot.splash) }
+          : base
+      case 'beacon':
+        return this.cards.banner
+          ? { ...base, buff: base.buff + CARD.banner.buff * this.cards.banner, range: base.range * this.cardPow('banner', CARD.banner.range) }
+          : base
+      default:
+        return base
+    }
+  }
+
+  /** What the next level of this tower costs, with Master Masons taken. */
+  private upgradePrice(t: Tower) {
+    const cost = upgradeCost(t.kind, t.level + 1)
+    return this.cards.masons ? Math.round(cost * this.cardPow('masons', CARD.masons.upgrade)) : cost
+  }
+
+  /** Every tower's damage multiplier from the army bonus; 1 outside endless. */
+  private armyMult = 1
+
+  /** Counts the kinds of tower standing; call after any is built or sold. */
+  private countArmy() {
+    if (!this.endless) return
+    const kinds = new Set<TowerKind>()
+    for (const t of this.towers.values()) kinds.add(t.kind)
+    this.armyMult = armyBonus(kinds.size)
+    this.state.army = Math.round((this.armyMult - 1) * 100)
   }
 
   /**
@@ -927,7 +1280,7 @@ export class Engine {
     let best = 1
     for (const b of this.towers.values()) {
       if (b === t || b.kind !== 'beacon') continue
-      const s = towerStats('beacon', b.level)
+      const s = this.statsOf(b)
       if (dist(b.x - t.x, b.y - t.y) <= s.range && s.buff > best) best = s.buff
     }
     return best
@@ -943,7 +1296,14 @@ export class Engine {
     let bestRank = -Infinity
     for (const e of this.enemies) {
       if (e.hp <= 0 || !this.inRange(e, t, s)) continue
-      const rank = t.target === 'strong' ? e.maxHP : t.target === 'armored' ? (e.armor > 0 ? 1 : 0) : 0
+      const rank =
+        t.target === 'strong'
+          ? e.maxHP
+          : t.target === 'armored'
+            ? e.armor > 0 ? 1 : 0
+            : t.target === 'healer'
+              ? e.kind === 'healer' ? 1 : 0
+              : 0
       if (!best || rank > bestRank || (rank === bestRank && e.progress > best.progress)) {
         best = e
         bestRank = rank
@@ -959,7 +1319,7 @@ export class Engine {
   private updateTowers(dt: number) {
     for (const t of this.towers.values()) {
       t.cooldown -= dt
-      const base = towerStats(t.kind, t.level)
+      const base = this.statsOf(t)
       // A beacon never fires and never picks a target. Its whole contribution is
       // read by the towers around it, in buffAt().
       if (t.kind === 'beacon') continue
@@ -971,7 +1331,7 @@ export class Engine {
         continue
       }
       // Frost is above this line because a multiplier on zero damage is zero.
-      const boost = this.buffAt(t) * (this.state.wave === this.rallyWave ? REVIVE_RALLY : 1)
+      const boost = this.buffAt(t) * this.armyMult * (this.state.wave === this.rallyWave ? REVIVE_RALLY : 1)
       const s = boost === 1 ? base : { ...base, damage: base.damage * boost }
       const target = this.pickTarget(t, s)
       if (!target) continue
@@ -1060,7 +1420,7 @@ export class Engine {
           const falloff = Math.max(0.4, 1 - (d / reach) * 0.5)
           this.damage(e, p.damage * falloff, p.pierce, p.by)
           // The shell cracks the armour of whatever it did not kill.
-          if (p.by === 'mortar' && e.hp > 0) e.shred = COMBO.shredTime
+          if (p.by === 'mortar' && e.hp > 0) e.shred = COMBO.shredTime * this.cardPow('siege', CARD.siege.shred)
         }
       }
     } else if (p.target && p.target.hp > 0) {
@@ -1154,8 +1514,11 @@ export class Engine {
    */
   private damage(e: Enemy, amount: number, pierce = false, by?: TowerKind) {
     if (e.hp <= 0) return
+    // Cards that pick out a kind of enemy (cards.ts).
+    if (e.kind === 'healer') amount *= this.cardPow('witchhunter', CARD.witchhunter.vsHealer)
+    if (by === 'lance' && (e.kind === 'boss' || e.kind === 'healer')) amount *= this.cardPow('dragonlance', CARD.dragonlance.vsBig)
     // A mortar shell cracked it: for a few seconds every hit is a lance hit.
-    const armor = e.shred > 0 ? 0 : e.armor
+    const armor = e.shred > 0 ? 0 : e.armor * this.cardPow('sharpened', CARD.sharpened.armor)
     const dealt = pierce || armor <= 0 ? amount : Math.max(amount * 0.1, amount - armor)
     const tally = by ? (this.stats.byTower[by] ??= { damage: 0, kills: 0 }) : null
     if (tally) tally.damage += Math.min(dealt, e.hp)
@@ -1163,11 +1526,12 @@ export class Engine {
     e.damaged = true
     if (e.hp <= 0) {
       if (tally) tally.kills += 1
-      this.stats.goldEarned += e.gold
-      this.state.gold += e.gold
+      const gold = this.cards.tax ? Math.round(e.gold * this.cardPow('tax', CARD.tax.gold)) : e.gold
+      this.stats.goldEarned += gold
+      this.state.gold += gold
       this.state.kills += 1
       sfx.play('coin')
-      this.float(`+${e.gold}`, e.x, e.y, '#ffd94d', true)
+      this.float(`+${gold}`, e.x, e.y, '#ffd94d', true)
       this.fx.push({
         t: 0,
         type: 'puff',
@@ -1192,7 +1556,7 @@ export class Engine {
    * list before their own blast goes out.
    */
   private burst(from: Enemy) {
-    const amount = from.maxHP * COMBO.burstShare
+    const amount = from.maxHP * COMBO.burstShare * this.cardPow('inferno', CARD.inferno.burst)
     this.fx.push({ t: 0, type: 'ring', dur: 0.35, x: from.x, y: from.y, radius: COMBO.burstRadius, color: '#ff8a2b' })
     for (const e of [...this.enemies]) {
       if (e.hp <= 0) continue
@@ -1363,7 +1727,8 @@ export class Engine {
     return (
       isBuildable(this.map, cell) &&
       !this.towers.has(key(cell)) &&
-      this.state.gold >= TOWER_COST[kind]
+      this.state.gold >= TOWER_COST[kind] &&
+      (this.mode.kind !== 'maze' || this.mazeAllows(cell))
     )
   }
 
@@ -1383,6 +1748,11 @@ export class Engine {
     if (!this.headless) this.actions.push({ tick: this.tickCount, type: 'place', x: cell.x, y: cell.y, kind })
     this.state.gold -= TOWER_COST[kind]
     this.state.towersBuilt += 1
+    this.remaze()
+    // A new kind on the board: every tower hits harder, and the player is told so.
+    const before = this.state.army
+    this.countArmy()
+    if (this.state.army > before) this.float(`ARMY +${this.state.army}%`, c.x, c.y - 30, '#d38bff')
     sfx.play('place')
   }
 
@@ -1391,12 +1761,12 @@ export class Engine {
     if (!t) return
     // What a beacon is doing for this tower right now, so the number on screen
     // is the one it actually fires with rather than the one on the price tag.
-    const boost = t.kind === 'beacon' || t.kind === 'frost' ? 1 : this.buffAt(t)
+    const boost = t.kind === 'beacon' || t.kind === 'frost' ? 1 : this.buffAt(t) * this.armyMult
     const { statKey, statArgs } = towerReadout(t.kind, t.level, boost)
     this.state.selected = {
       kind: t.kind,
       level: t.level,
-      upgradeCost: t.level < this.maxLevel ? upgradeCost(t.kind, t.level + 1) : null,
+      upgradeCost: t.level < this.maxLevel ? this.upgradePrice(t) : null,
       sellValue: this.sellValue(t),
       statKey,
       statArgs,
@@ -1429,6 +1799,30 @@ export class Engine {
     g.clearRect(0, 0, this.canvas.width, this.canvas.height)
     g.setTransform(this.scale, 0, 0, this.scale, 0, 0)
     if (this.terrain) g.drawImage(this.terrain, 0, 0, C.width, C.height)
+    // Maze mode: the road the walkers will take right now, as a trail of dots.
+    if (this.mode.kind === 'maze' && this.route.length > 1) {
+      // Bright dots on a dark ring, drifting towards the castle: readable on
+      // grass at a glance, and it shows which way the road runs.
+      g.save()
+      const r = this.route
+      const drift = (this.clock * 0.9) % 1
+      for (let i = 0; i < r.length - 1; i++) {
+        for (let k = 0; k < 3; k++) {
+          const f = (k + drift) / 3
+          const x = r[i].x + (r[i + 1].x - r[i].x) * f
+          const y = r[i].y + (r[i + 1].y - r[i].y) * f
+          g.fillStyle = 'rgba(40, 26, 10, 0.45)'
+          g.beginPath()
+          g.arc(x, y + 1, 6, 0, Math.PI * 2)
+          g.fill()
+          g.fillStyle = 'rgba(255, 228, 140, 0.95)'
+          g.beginPath()
+          g.arc(x, y, 4.2, 0, Math.PI * 2)
+          g.fill()
+        }
+      }
+      g.restore()
+    }
 
     // depth-sorted world layer
     type Drawable = { y: number; draw: () => void }
@@ -1468,9 +1862,12 @@ export class Engine {
       })
     }
 
+    const skin = this.cosmetics.skin
     for (const t of this.towers.values()) {
-      const im = building(t.kind, t.level)
-      if (!im) continue
+      const plain = building(t.kind, t.level)
+      if (!plain) continue
+      const sk = skin === 'conviction' ? convictionTower(plain, t.kind) : null
+      const im = sk?.img ?? plain
       const pop = t.pop > 0 ? 1 + Math.sin((1 - t.pop / 0.2) * Math.PI) * 0.12 : 1
       // towerDrawScale keeps the stone base the same size across every kind,
       // whatever its weapon hangs over the edge.
@@ -1505,11 +1902,24 @@ export class Engine {
           // every tower on one line whatever it is holding, and closes the
           // 4.5px drift the original five had between ballista and tesla.
           drawAnchored(g, im, t.x, t.y + C.cell * 0.5, w, h, 0.5, 0)
+          if (sk) {
+            // Conviction: the mint trim glows, and the mark at the tower's foot.
+            const breathe = this.cosmetics.glow ? 0.5 + 0.5 * Math.sin(this.clock * 1.8 + t.y * 0.03) : 0
+            if (this.cosmetics.glow) {
+              g.save()
+              g.globalCompositeOperation = 'lighter'
+              g.globalAlpha = 0.45 + 0.4 * breathe
+              drawAnchored(g, sk.glow, t.x, t.y + C.cell * 0.5, w, h, 0.5, 0)
+              g.restore()
+            }
+            drawMark(g, t.x + C.cell * 0.3, t.y + C.cell * 0.3, 5, this.cosmetics.glow ? 0.55 + 0.45 * breathe : 0)
+          }
           for (let i = 0; i < over; i++) {
             const cx = t.x + (i - (over - 1) / 2) * 11
             const cy = t.y - C.cell * 0.66
             g.save()
-            g.fillStyle = over > 1 ? '#ff9a4d' : '#ffdf7a'
+            // Tier chevrons follow the skin: mint, and near-white at tier 5.
+            g.fillStyle = skin === 'conviction' ? (over > 1 ? '#eafff3' : CONVICTION.green) : over > 1 ? '#ff9a4d' : '#ffdf7a'
             g.strokeStyle = 'rgba(0,0,0,0.6)'
             g.lineWidth = 2
             g.beginPath()
@@ -1535,6 +1945,14 @@ export class Engine {
 
     // projectiles
     for (const p of this.projectiles) {
+      if (this.cosmetics.trail) {
+        const pts = this.trails.get(p) ?? []
+        const lastPt = pts[pts.length - 1]
+        if (!lastPt || lastPt.x !== p.x || lastPt.y !== p.y) pts.push({ x: p.x, y: p.y })
+        if (pts.length > 12) pts.shift()
+        this.trails.set(p, pts)
+        drawTrail(g, pts, p.cannon ? 7 : 4)
+      }
       g.save()
       g.translate(p.x, p.y)
       g.rotate(p.angle)
@@ -1580,20 +1998,40 @@ export class Engine {
       const s = 0.2 + 0.8 * e.spawnT
       g.translate(e.x, e.y - bob)
       g.scale(s, s)
-      drawAnchored(g, im, 0, 0, w, h, 0.5, 0.5, e.faceRight)
       // What is being done to it, as a wash over the sprite: blue for slowed,
       // violet for cracked armour, orange for burning. The combos are only
       // worth building if you can see them going off.
-      g.globalCompositeOperation = 'source-atop'
-      for (const [on, color] of [
-        [e.slow < 1, '#4fd8ff'],
-        [e.shred > 0, '#b77bff'],
-        [e.burn > 0, '#ff7a1f'],
-      ] as const) {
-        if (!on) continue
-        g.globalAlpha = 0.32 * e.spawnT
-        g.fillStyle = color
-        g.fillRect(-w / 2, -h / 2, w, h)
+      const washes: string[] = []
+      if (e.slow < 1) washes.push('#4fd8ff')
+      if (e.shred > 0) washes.push('#b77bff')
+      if (e.healed > 0) washes.push('#6dff5a')
+      if (e.burn > 0) washes.push('#ff7a1f')
+      if (washes.length === 0) {
+        drawAnchored(g, im, 0, 0, w, h, 0.5, 0.5, e.faceRight)
+      } else {
+        // The sprite is washed on a canvas of its own and then drawn. Washed
+        // in place, 'source-atop' takes the ground under it for part of the
+        // picture and paints the whole box: a coloured square, not an enemy.
+        const k = this.scale * s
+        const pw = Math.ceil(w * k) + 2
+        const ph = Math.ceil(h * k) + 2
+        const c = (this.wash ??= document.createElement('canvas'))
+        if (c.width < pw) c.width = pw
+        if (c.height < ph) c.height = ph
+        const cg = c.getContext('2d')!
+        cg.setTransform(1, 0, 0, 1, 0, 0)
+        cg.globalCompositeOperation = 'source-over'
+        cg.globalAlpha = 1
+        cg.clearRect(0, 0, c.width, c.height)
+        cg.setTransform(k, 0, 0, k, pw / 2, ph / 2)
+        drawAnchored(cg, im, 0, 0, w, h, 0.5, 0.5, e.faceRight)
+        cg.globalCompositeOperation = 'source-atop'
+        cg.globalAlpha = 0.32
+        for (const color of washes) {
+          cg.fillStyle = color
+          cg.fillRect(-w / 2 - 1, -h / 2 - 1, w + 2, h + 2)
+        }
+        g.drawImage(c, 0, 0, pw, ph, -pw / (2 * k), -ph / (2 * k), pw / k, ph / k)
       }
       g.restore()
     }
@@ -1754,7 +2192,7 @@ export class Engine {
     }
     const t = this.selectedCell ? this.towers.get(this.selectedCell) : null
     if (t) {
-      const s = towerStats(t.kind, t.level)
+      const s = this.statsOf(t)
       g.save()
       g.strokeStyle = 'rgba(255,255,255,0.75)'
       g.fillStyle = 'rgba(255,255,255,0.10)'

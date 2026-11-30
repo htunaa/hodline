@@ -2,7 +2,7 @@
 //
 //   npm install
 //   npm run build
-//   node verify.mjs examples/endless-wave-51.json
+//   node verify.mjs examples/endless-wave-42.json
 //
 // This is the same check the Hodline server runs on every submitted score.
 
